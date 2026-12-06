@@ -22,6 +22,7 @@
   nixpkgs.overlays = [
     (import ./overlays/flameshot.nix)
     (import ./overlays/tlauncher.nix)
+    (import ./overlays/discord.nix)
   ];
 
   # Package lists live in modules/**/<module>.packages.json, the single source of truth that
