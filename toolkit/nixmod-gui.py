@@ -7,8 +7,10 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+import urllib.request
 
 import gi
 
@@ -40,9 +42,6 @@ ACTIONS = {
                     done="System rebuilt", fail="Rebuild failed"),
     "try": dict(argv=toolkit("test"), root=True, running="Activating configuration…",
                 done="Configuration active until the next reboot", fail="Activation failed"),
-    "update": dict(argv=toolkit("flake-update"), root=False, running="Updating package versions…",
-                   done="Package versions updated. Rebuild to install them.", fail="Updating versions failed",
-                   followup=("Rebuild now", "rebuild")),
     "check": dict(argv=NIX + ["flake", "check", f"path:{REPO}"], root=False, running="Checking configuration…",
                   done="No errors found", fail="The configuration has errors"),
     "clean": dict(argv=toolkit("clean"), root=True, running="Freeing disk space…",
@@ -463,6 +462,70 @@ def flake_inputs():
     return found
 
 
+VERSIONS_EXPR = """attrs: pkgs: map (a: let
+  r = builtins.tryEval ((pkgs.lib.attrByPath (pkgs.lib.splitString "." a) { } pkgs).version or "");
+in if r.success then r.value else "") (builtins.fromJSON attrs)"""
+
+
+def package_versions(attrs, lock=None):
+    """{attr: version} in this config's pkgs (overlays included), as flake.lock or `lock` pins it."""
+    ref = ["--reference-lock-file", lock] if lock else []
+    proc = subprocess.run(NIX + ["eval", "--json", "--no-write-lock-file", *ref,
+                                 f"path:{REPO}#nixosConfigurations.nixos.pkgs",
+                                 "--apply", f"({VERSIONS_EXPR}) {json.dumps(json.dumps(attrs))}"],
+                          capture_output=True, text=True, check=True)
+    return dict(zip(attrs, json.loads(proc.stdout)))
+
+
+def github_commits(owner, repo, old, new):
+    """→ (commit count, newest-first subjects), or (None, []) when GitHub can't be asked (offline, rate limit)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/compare/{old}...{new}",
+                                 headers={"Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.load(r)
+    except (OSError, ValueError):
+        return None, []
+    return d.get("total_commits"), [c["commit"]["message"].split("\n")[0] for c in reversed(d.get("commits", []))]
+
+
+def preview_update(names, attrs):
+    """Lock `names` (all inputs if empty) to their newest commits in a scratch lock file, leaving flake.lock
+    alone, and say what that changes. Applying the update is copying that file over flake.lock, so what was
+    previewed is exactly what gets installed. → dict(lock, inputs=[...], versions=[(attr, old, new)])."""
+    fd, path = tempfile.mkstemp(prefix="nixmod-", suffix=".lock")
+    os.close(fd)
+    try:
+        subprocess.run(NIX + ["flake", "update", *names, "--flake", f"path:{REPO}", "--output-lock-file", path],
+                       capture_output=True, text=True, check=True)
+        old, new = read_json(os.path.join(REPO, "flake.lock"), {}), read_json(path, {})
+        inputs = []
+        for name, ref in sorted(new["nodes"][new["root"]]["inputs"].items()):
+            if not isinstance(ref, str):  # follows another input
+                continue
+            was = old.get("nodes", {}).get(old.get("nodes", {}).get(old.get("root"), {}).get("inputs", {})
+                                           .get(name), {}).get("locked", {})
+            now = new["nodes"][ref]["locked"]
+            if was == now:
+                continue
+            change = dict(name=name, old_rev=(was.get("rev") or "")[:7], new_rev=(now.get("rev") or "")[:7],
+                          modified=now.get("lastModified"), url=None, commits=None, subjects=[])
+            if now.get("type") == "github" and was.get("rev"):
+                change["url"] = f"https://github.com/{now['owner']}/{now['repo']}/compare/{was['rev']}...{now['rev']}"
+                if name != "nixpkgs":  # thousands of commits; the package versions below say more
+                    change["commits"], change["subjects"] = github_commits(now["owner"], now["repo"],
+                                                                           was["rev"], now["rev"])
+            inputs.append(change)
+        versions = []
+        if old and any(c["name"] == "nixpkgs" for c in inputs):
+            before, after = package_versions(attrs), package_versions(attrs, path)
+            versions = [(a, before[a], after[a]) for a in sorted(attrs) if before[a] != after[a]]
+        return dict(lock=path, inputs=inputs, versions=versions)
+    except BaseException:
+        os.remove(path)
+        raise
+
+
 # ---------- auto-commit of the package lists after a successful switch (GUI only, not nixmod.sh) ----------
 LISTS_SPEC = ":(glob)nixmod-system/modules/**/*.packages.json"
 
@@ -603,8 +666,8 @@ class FlakeRow(Gtk.ListBoxRow):
             box.append(label(f"updates with {flake['companion_of']}", "faint"))
         else:
             btn = Gtk.Button(label="Update", valign=Gtk.Align.CENTER, css_classes=["flat"])
-            btn.set_tooltip_text(f"Update {flake['name']} to its latest commit in flake.lock")
-            btn.connect("clicked", lambda *_: win.update_input(flake))
+            btn.set_tooltip_text(f"See what's new in {flake['name']}, then update flake.lock")
+            btn.connect("clicked", lambda *_: win.ask_update(flake))
             win.flake_buttons.append(btn)
             box.append(btn)
         self.set_child(box)
@@ -817,14 +880,113 @@ class Window(Gtk.ApplicationWindow):
     def refresh_flakes(self):
         self.in_background(flake_inputs, "flakes")
 
-    def update_input(self, flake):
-        names = [flake["name"], *flake["companions"]]
-        self.start(dict(
-            argv=["bash", "-c", 'cd "$1" && shift && nix --extra-experimental-features "nix-command flakes" '
-                                'flake update "$@"', "_", REPO, *names],
-            root=False, running=f"Updating {flake['name']}…",
-            done=f"{flake['name']} updated. Rebuild to use it.", fail=f"Updating {flake['name']} failed",
-            followup=("Rebuild now", "rebuild"), after=self.refresh_flakes))
+    def ask_update(self, flake=None):
+        """Show what an update would bring in (new commits, package versions) before touching flake.lock.
+        flake=None updates every input."""
+        what = flake["name"] if flake else "package versions"
+        names = [flake["name"], *flake["companions"]] if flake else []
+        win = Gtk.Window(transient_for=self, modal=True, title=f"Update {what}", default_width=560,
+                         default_height=480)
+        win.set_titlebar(Gtk.HeaderBar(decoration_layout=":close"))
+        keys = Gtk.ShortcutController()
+        keys.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string("Escape"),
+                                       action=Gtk.CallbackAction.new(lambda *_: win.close() or True)))
+        win.add_controller(keys)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=20, margin_bottom=20, margin_start=22, margin_end=22)
+        status = Gtk.Box(spacing=10)
+        spinner = Gtk.Spinner(spinning=True)
+        summary = label("Checking for newer versions…", "dim", wrap=True)
+        status.append(spinner)
+        status.append(summary)
+        box.append(status)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.append(Gtk.ScrolledWindow(child=body, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel", css_classes=["flat"])
+        ok = Gtk.Button(label="Update", sensitive=False)
+        buttons.append(cancel)
+        buttons.append(ok)
+        box.append(buttons)
+        win.set_child(box)
+        preview = {}
+
+        def closed(*_):
+            if preview.get("lock") and os.path.exists(preview["lock"]):
+                os.remove(preview["lock"])
+            return False
+
+        def shown(result, error):
+            preview.update(result or {})
+            if not win.get_visible():  # closed while checking
+                return closed()
+            spinner.set_visible(False)
+            if error:
+                summary.set_css_classes(["dialog-error"])
+                summary.set_text(f"Couldn't check for updates: {error}")
+                return
+            inputs, versions = preview["inputs"], preview["versions"]
+            if not inputs:
+                summary.set_text("Already up to date. Nothing to download.")
+                cancel.set_label("Close")
+                return
+            summary.set_text(f"{len(inputs)} input{'s' if len(inputs) != 1 else ''} will change. "
+                             "New packages are downloaded when you rebuild.")
+            for c in inputs:
+                head = Gtk.Box(spacing=10)
+                head.append(label(c["name"], "name"))
+                revs = f"{c['old_rev'] or 'new'} → {c['new_rev']}" if c["new_rev"] else "changed"
+                head.append(label(revs, "faint", "mono"))
+                if c["modified"]:
+                    head.append(label(f"from {humanize_age(time.time() - c['modified'])}", "faint"))
+                if c["url"]:
+                    n = c["commits"]
+                    head.append(Gtk.LinkButton(uri=c["url"], css_classes=["link"], hexpand=True,
+                                               halign=Gtk.Align.END,
+                                               label=f"{n} commit{'s' if n != 1 else ''}" if n else "Compare"))
+                group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                group.append(head)
+                body.append(group)
+                shown = c["subjects"][:8]
+                more = (c["commits"] or len(shown)) - len(shown)
+                if shown:
+                    lines = label("\n".join(f"• {s}" for s in shown) + (f"\nand {more} more" if more > 0 else ""),
+                                  "dim", wrap=True)
+                    lines.set_margin_start(12)
+                    group.append(lines)
+            if versions:
+                body.append(label(f"Your packages with a new version ({len(versions)})", "name"))
+                grid = Gtk.Grid(column_spacing=14, row_spacing=3, margin_start=12)
+                for i, (attr, old, new) in enumerate(versions):
+                    grid.attach(label(attr), 0, i, 1, 1)
+                    grid.attach(label(f"{old or '?'} → {new or 'removed'}", "dim", "mono"), 1, i, 1, 1)
+                body.append(grid)
+            elif any(c["name"] == "nixpkgs" for c in inputs):
+                body.append(label("None of your listed packages change version.", "dim"))
+            ok.set_sensitive(True)
+
+        def go(*_):
+            lock = preview.pop("lock")  # handed to cp; not deleted on close
+            win.destroy()
+            self.start(dict(argv=["bash", "-c", 'cp "$1" "$2" && rm "$1"', "_", lock,
+                                  os.path.join(REPO, "flake.lock")],
+                            root=False, running=f"Updating {what}…", done=f"{what.capitalize()} updated. Rebuild to install "
+                            f"{'it' if flake else 'them'}.", fail=f"Updating {what} failed",
+                            followup=("Rebuild now", "rebuild"), after=self.refresh_flakes))
+
+        def work():
+            try:
+                result, error = preview_update(names, list(self.desired)), None
+            except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
+                lines = (getattr(e, "stderr", None) or str(e)).strip().splitlines()
+                result, error = None, lines[-1] if lines else "unknown error"
+            GLib.idle_add(shown, result, error)
+
+        win.connect("close-request", closed)
+        ok.connect("clicked", go)
+        cancel.connect("clicked", lambda *_: win.close())
+        threading.Thread(target=work, daemon=True).start()
+        win.present()
 
     def program_categories(self):
         """Sidebar entries for option-enabled programs: one per scope (system, each user's Home Manager)."""
@@ -1198,7 +1360,8 @@ class Window(Gtk.ApplicationWindow):
             text.append(label(desc, "dim", wrap=True))
             btn = Gtk.Button(label=btn_label, valign=Gtk.Align.CENTER,
                              css_classes=["destructive"] if action == "clean" else [])
-            btn.connect("clicked", lambda _b, a=action: self.ask_clean() if a == "clean" else self.start(a))
+            btn.connect("clicked", lambda _b, a=action: self.ask_clean() if a == "clean" else
+                        self.ask_update() if a == "update" else self.start(a))
             self.action_buttons.append(btn)
             box.append(text)
             box.append(btn)
