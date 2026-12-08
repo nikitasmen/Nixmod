@@ -7,6 +7,13 @@
   enable = true; 
   }; 
 
+  # Stable DRM names for Hyprland's AQ_DRM_DEVICES: cardN numbering changes between boots
+  # (simpledrm sometimes takes card0), and /dev/dri/by-path names contain ':' which breaks the list.
+  services.udev.extraRules = ''
+    SUBSYSTEM=="drm", KERNEL=="card*", KERNELS=="0000:05:00.0", SYMLINK+="dri/amd-igpu"
+    SUBSYSTEM=="drm", KERNEL=="card*", KERNELS=="0000:01:00.0", SYMLINK+="dri/nvidia-dgpu"
+  '';
+
   services.xserver.videoDrivers = [ "modesetting" "nvidia" ];
 
   hardware.nvidia = {
